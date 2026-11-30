@@ -36,12 +36,15 @@ jobs:
           AZURE_PASSWORD: ${{ secrets.AZURE_PASSWORD }}
         run: python sync.py
 
-      - name: Zrzuty debugowe (gdy błąd)
-        if: failure()
+      - name: Zrzuty debugowe
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: debug
-          path: '*.png'
+          path: |
+            debug_*.png
+            debug_*.html
+          if-no-files-found: ignore
           retention-days: 5
 
       - name: Publikacja na GitHub Pages
