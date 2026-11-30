@@ -5,6 +5,8 @@ Bazuje na pomyśle i przepływie logowania kolegi (schedule_sync.py), rozbudowan
 sale i kierunki. Uruchamiane na GitHub Actions. Dane logowania w sekretach: AZURE_EMAIL, AZURE_PASSWORD.
 """
 import asyncio
+import base64
+import hashlib
 import json
 import os
 import pathlib
@@ -22,6 +24,23 @@ TZ = pytz.timezone("Europe/Warsaw")
 
 EMAIL = os.environ.get("AZURE_EMAIL")
 PASSWORD = os.environ.get("AZURE_PASSWORD")
+PANEL_PASSPHRASE = os.environ.get("PANEL_PASSPHRASE")  # kod dostępu do panelu (szyfruje dane)
+
+PBKDF2_ITERS = 200000
+
+
+def encrypt_blob(passphrase: str, data_bytes: bytes) -> str:
+    """AES-256-GCM, klucz z PBKDF2-HMAC-SHA256. Format zgodny z WebCrypto: base64(salt|iv|ciphertext+tag)."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    salt = os.urandom(16)
+    iv = os.urandom(12)
+    key = hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), salt, PBKDF2_ITERS, 32)
+    ct = AESGCM(key).encrypt(iv, data_bytes, None)
+    return base64.b64encode(salt + iv + ct).decode("ascii")
+
+
+def ics_token(passphrase: str) -> str:
+    return hashlib.sha256((passphrase + "ics").encode("utf-8")).hexdigest()[:16]
 
 
 def load_config():
@@ -169,9 +188,21 @@ async def main():
         sys.exit(1)
 
     PUBLIC.mkdir(exist_ok=True)
-    (PUBLIC / "data.json").write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), "utf-8")
-    (PUBLIC / "plan_zajec.ics").write_bytes(build_ics(data))
-    print("💾 Zapisano public/data.json oraz public/plan_zajec.ics")
+    # usuń stare pliki, żeby nie zostały nieświeże/niezaszyfrowane kopie
+    for old in PUBLIC.glob("data.*"):
+        old.unlink()
+    for old in PUBLIC.glob("plan*.ics"):
+        old.unlink()
+
+    blob = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if PANEL_PASSPHRASE:
+        (PUBLIC / "data.enc").write_text(encrypt_blob(PANEL_PASSPHRASE, blob), "utf-8")
+        (PUBLIC / f"plan-{ics_token(PANEL_PASSPHRASE)}.ics").write_bytes(build_ics(data))
+        print("🔒 Zapisano zaszyfrowane public/data.enc + kalendarz pod tajnym adresem")
+    else:
+        (PUBLIC / "data.json").write_text(blob.decode("utf-8"), "utf-8")
+        (PUBLIC / "plan_zajec.ics").write_bytes(build_ics(data))
+        print("⚠️  Brak sekretu PANEL_PASSPHRASE — zapisano NIESZYFROWANE dane (tylko do testów!)")
 
 
 if __name__ == "__main__":
