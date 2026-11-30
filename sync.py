@@ -66,9 +66,17 @@ async def login(page):
             await page.wait_for_timeout(3000)
             break
     await page.wait_for_timeout(4000)
-    # wróć na stronę główną Cambridge, żeby mieć pełne menu
-    await page.goto(CAMBRIDGE_URL, wait_until="domcontentloaded")
+    # WAŻNE: Azure przekierowuje z powrotem do Cambridge z sesją zaszytą w adresie URL
+    # (_SessionID/_SessionKey — nie w cookie). NIE wolno wchodzić na goły CAMBRIDGE_URL,
+    # bo to gubi sesję i ląduje z powrotem na logowaniu. Zostajemy na stronie po zalogowaniu.
+    try:
+        await page.wait_for_url("**student.szkolafilmowa.pl/palio/**_SessionID=**", timeout=20000)
+    except Exception:
+        pass
     await page.wait_for_timeout(2500)
+    if "student.szkolafilmowa.pl" not in page.url or "_SessionID" not in page.url:
+        raise RuntimeError(f"Po logowaniu brak sesji w adresie (URL: {page.url}). "
+                           "Sprawdź e-mail/hasło w sekretach albo czy nie pojawił się dodatkowy ekran Microsoft.")
 
 
 def build_ics(data):
@@ -117,17 +125,36 @@ async def main():
         browser = await p.chromium.launch(headless=True, args=["--no-sandbox"])
         ctx = await browser.new_context(locale="pl-PL")
         page = await ctx.new_page()
+        import traceback
+
+        async def dump(tag):
+            try:
+                await page.screenshot(path=str(HERE / f"debug_{tag}.png"), full_page=False)
+                html = await page.content()
+                (HERE / f"debug_{tag}.html").write_text(html, "utf-8")
+                print(f"🖼  Zapisano debug_{tag}.png + .html | URL: {page.url}")
+            except Exception as ee:
+                print(f"(nie udało się zrobić zrzutu: {ee})")
+
         try:
             await login(page)
+            print(f"➡️  Po logowaniu jestem na: {page.url}")
         except Exception as e:
-            await page.screenshot(path=str(HERE / "debug_login.png"))
             print(f"❌ Logowanie nie powiodło się: {e}")
+            await dump("login")
             await browser.close()
             sys.exit(1)
 
         print("📥 Pobieram dane (plan, indeks, sale, kierunki)…")
-        await page.add_script_tag(path=str(HERE / "scrape_core.js"))
-        data = await page.evaluate("(cfg) => window.CAMBRIDGE_BUILD(cfg)", cfg)
+        try:
+            await page.add_script_tag(path=str(HERE / "scrape_core.js"))
+            data = await page.evaluate("(cfg) => window.CAMBRIDGE_BUILD(cfg)", cfg)
+        except Exception as e:
+            print(f"❌ Pobieranie danych nie powiodło się: {e}")
+            traceback.print_exc()
+            await dump("build")
+            await browser.close()
+            sys.exit(1)
         await browser.close()
 
     weeks = (data.get("myPlan") or {}).get("weeks") or {}
