@@ -30,6 +30,7 @@ const colorFor = (s) => { let h = 0; for (const c of String(s)) h = (h * 31 + c.
 const store = {
   get: (k, d) => { try { return JSON.parse(localStorage.getItem('cb_' + k)) ?? d; } catch { return d; } },
   set: (k, v) => { try { localStorage.setItem('cb_' + k, JSON.stringify(v)); } catch {} },
+  del: (k) => { try { localStorage.removeItem('cb_' + k); } catch {} },
 };
 function toast(msg) {
   const t = document.getElementById('toast');
@@ -404,44 +405,124 @@ function viewChanges(v) {
 
 // ---------- Ustawienia ----------
 function viewSettings(v) {
-  const icsRel = (window.CAMBRIDGE_DATA || 'data.json').replace(/data\.json.*$/, 'plan_zajec.ics');
-  const ics = window.CAMBRIDGE_ICS || icsRel;
-  const abs = new URL(ics, location.href).href;
   v.innerHTML = `<div class="head"><div><div class="eyebrow">Panel</div><h1>Ustawienia</h1></div></div>
   <div class="grid g-2">
     <section class="glass card"><div class="section-title"><h2>Dane</h2></div>
-      <dl class="detail-list" style="margin-top:4px"><dt>Konto</dt><dd>${esc(DB.user || '—')}</dd><dt>Zaktualizowano</dt><dd>${esc(ago(DB.generated))}</dd>
+      <dl class="detail-list" style="margin-top:4px"><dt>Konto</dt><dd>${esc((ACCOUNT && ACCOUNT.name) || DB.user || '—')}</dd><dt>Student</dt><dd>${esc(DB.user || '—')}</dd><dt>Zaktualizowano</dt><dd>${esc(ago(DB.generated))}</dd>
       <dt>Plan</dt><dd>${esc(weekKeys((DB.myPlan || {}).weeks).length)} ${plural(weekKeys((DB.myPlan || {}).weeks).length, 'tydzień', 'tygodnie', 'tygodni')}</dd></dl>
-      <p class="muted" style="font-size:13px;margin-top:14px">Dane odświeżają się automatycznie kilka razy dziennie. Jeśli chcesz wymusić teraz — uruchom „Sync Cambridge” w zakładce Actions na GitHubie.</p></section>
+      <p class="muted" style="font-size:13px;margin-top:14px">Dane odświeżają się automatycznie kilka razy dziennie. Możesz wymusić teraz w „Actions → Sync Cambridge” na GitHubie.</p></section>
     <section class="glass card"><div class="section-title"><h2>Kalendarz w telefonie</h2></div>
-      <p class="muted" style="margin-top:0">Zasubskrybuj plan w Kalendarzu Apple/Google — aktualizuje się sam.</p>
-      <div class="code-box"><span>${esc(abs)}</span><button class="btn" data-copy="${esc(abs)}">Kopiuj</button></div>
-      <div style="margin-top:10px"><a class="btn" href="${esc(abs.replace(/^https?:/, 'webcal:'))}">${I.week}Dodaj do Kalendarza</a></div></section>
+      <p class="muted" style="margin-top:0">Zasubskrybuj plan w Kalendarzu Apple/Google — aktualizuje się sam. Adres jest tajny (zależy od kodu dostępu).</p>
+      <div class="code-box"><span id="ics-url">…</span><button class="btn" id="ics-copy">Kopiuj</button></div>
+      <div style="margin-top:10px"><a class="btn" id="ics-add" href="#">${I.week}Dodaj do Kalendarza</a></div></section>
     <section class="glass card"><div class="section-title"><h2>Na iPhonie jak aplikacja</h2></div>
       <p class="muted" style="margin-top:0">Udostępnij → „Do ekranu początkowego”. Panel otworzy się pełnoekranowo, bez paska Safari.</p></section>
-    <section class="glass card"><div class="section-title"><h2>Prywatność</h2></div>
-      <p class="muted" style="margin-top:0">Panel nie zna Twojego hasła — logowanie robi GitHub Actions. Ten widok to tylko gotowe dane.</p></section>
+    <section class="glass card"><div class="section-title"><h2>Dostęp</h2></div>
+      <p class="muted" style="margin-top:0">Dane są zaszyfrowane. Panel odszyfrowuje je Twoim kodem dostępu i pamięta go na tym urządzeniu.</p>
+      <button class="btn" id="logout" style="margin-top:6px">Wyloguj i zapomnij kod</button></section>
   </div>`;
+  v.querySelector('#logout').addEventListener('click', logout);
+  // tajny adres kalendarza z tokenu kodu dostępu
+  if (PASS && ACCOUNT && ACCOUNT.enc !== false) {
+    sha256hex(PASS + 'ics').then((h) => {
+      const abs = new URL(icsUrl(ACCOUNT, h.slice(0, 16)), location.href).href;
+      const span = v.querySelector('#ics-url'), copy = v.querySelector('#ics-copy'), add = v.querySelector('#ics-add');
+      if (span) span.textContent = abs;
+      if (copy) copy.dataset.copy = abs;
+      if (add) add.href = abs.replace(/^https?:/, 'webcal:');
+    });
+  } else {
+    const span = v.querySelector('#ics-url'); if (span) span.textContent = 'dostępny po zalogowaniu kodem';
+  }
 }
 document.addEventListener('click', async (e) => {
   const b = e.target.closest('[data-copy]'); if (!b) return;
   try { await navigator.clipboard.writeText(b.dataset.copy); toast('Skopiowano'); } catch { toast('Nie udało się skopiować'); }
 });
 
-// ---------- start ----------
-async function boot() {
-  $app.innerHTML = `<div class="auth"><div class="glass"><div class="brand-mark"></div><h1>Cambridge+</h1><p>Wczytuję plan…</p><span class="spin"></span></div></div>`;
-  try {
-    const url = (window.CAMBRIDGE_DATA || 'data.json') + (location.hostname === 'localhost' ? '?t=' + Date.now() : '');
-    const r = await fetch(url, { cache: 'no-store' });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    DB = await r.json();
-  } catch (e) {
-    $app.innerHTML = `<div class="auth"><div class="glass">${emptyCard('📡', 'Brak danych', 'Nie udało się wczytać data.json. Jeśli to pierwsze uruchomienie, poczekaj aż GitHub Actions pobierze dane.')}</div></div>`;
-    return;
-  }
+// ---------- logowanie + szyfrowanie ----------
+let ACCOUNT = null, PASS = null;
+const accounts = () => (window.CAMBRIDGE_ACCOUNTS || []).length ? window.CAMBRIDGE_ACCOUNTS : [{ id: 'default', name: 'Panel', data: window.CAMBRIDGE_DATA || 'data.enc', enc: window.CAMBRIDGE_DATA ? false : true }];
+const b64bytes = (s) => Uint8Array.from(atob(s.trim()), (c) => c.charCodeAt(0));
+async function sha256hex(s) {
+  const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+  return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+async function decryptBlob(b64, passphrase) {
+  const raw = b64bytes(b64);
+  const salt = raw.slice(0, 16), iv = raw.slice(16, 28), ct = raw.slice(28);
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(passphrase), 'PBKDF2', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 200000, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
+  return JSON.parse(new TextDecoder().decode(pt));
+}
+async function loadAccount(acct, passphrase) {
+  const url = acct.data + (location.hostname === 'localhost' ? '?t=' + Date.now() : '');
+  const r = await fetch(url, { cache: 'no-store' });
+  if (!r.ok) throw new Error('Nie udało się pobrać danych (HTTP ' + r.status + ').');
+  if (acct.enc === false) return await r.json();
+  const blob = await r.text();
+  try { return await decryptBlob(blob, passphrase); }
+  catch (e) { const err = new Error('bad-pass'); err.badPass = true; throw err; }
+}
+function icsUrl(acct, token) { return acct.data.replace(/[^/]*$/, '') + 'plan-' + token + '.ics'; }
+
+function showLogin(preErr) {
+  const accs = accounts();
+  const lastId = store.get('acct', accs[0].id);
+  const multi = accs.length > 1;
+  $app.innerHTML = `<div class="auth"><div class="glass">
+    <div class="brand-mark"></div><h1>Cambridge+</h1>
+    <p>Podaj kod dostępu, aby odblokować panel.</p>
+    <form id="lf">
+      ${multi ? `<div class="field"><label>Konto</label><select class="input" name="acct">${accs.map((a) => `<option value="${esc(a.id)}" ${a.id === lastId ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></div>` : ''}
+      <div class="field"><label>Kod dostępu</label><input class="input" type="password" name="pass" autocomplete="current-password" required autofocus></div>
+      <label style="display:flex;gap:8px;align-items:center;font-size:13.5px;color:var(--ink-2);padding-left:2px"><input type="checkbox" name="remember" checked style="width:auto">Zapamiętaj mnie na tym urządzeniu</label>
+      <button class="btn primary" style="justify-content:center;padding:12px;margin-top:4px">Wejdź</button>
+      <div class="err" id="le">${preErr ? esc(preErr) : ''}</div>
+    </form></div></div>`;
+  document.getElementById('lf').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target, btn = f.querySelector('button');
+    const acct = accs.find((a) => a.id === (f.acct ? f.acct.value : accs[0].id)) || accs[0];
+    const pass = f.pass.value;
+    btn.innerHTML = '<span class="spin"></span>';
+    try {
+      DB = await loadAccount(acct, pass);
+      ACCOUNT = acct; PASS = pass;
+      store.set('acct', acct.id);
+      if (f.remember.checked) store.set('pass:' + acct.id, pass); else store.del && store.del('pass:' + acct.id);
+      start();
+    } catch (err) {
+      document.getElementById('le').textContent = err.badPass ? 'Zły kod dostępu.' : err.message;
+      btn.textContent = 'Wejdź';
+    }
+  });
+}
+function logout() {
+  if (ACCOUNT) { try { localStorage.removeItem('cb_pass:' + ACCOUNT.id); } catch {} }
+  PASS = null; DB = null; location.hash = ''; showLogin();
+}
+
+function start() {
   if (!location.hash) location.hash = '#/dzis';
+  if (!document.querySelector('.shell')) $app.innerHTML = '';
   route();
 }
-window.addEventListener('hashchange', route);
+
+// ---------- bootstrap ----------
+async function boot() {
+  const accs = accounts();
+  const acctId = store.get('acct', accs[0].id);
+  const acct = accs.find((a) => a.id === acctId) || accs[0];
+  const saved = store.get('pass:' + acct.id, null);
+  if (acct.enc === false) { // tryb bez szyfrowania (test)
+    try { DB = await loadAccount(acct, null); ACCOUNT = acct; return start(); } catch (e) { return showLogin(e.message); }
+  }
+  if (!saved) return showLogin();
+  $app.innerHTML = `<div class="auth"><div class="glass"><div class="brand-mark"></div><h1>Cambridge+</h1><p>Odblokowuję…</p><span class="spin"></span></div></div>`;
+  try { DB = await loadAccount(acct, saved); ACCOUNT = acct; PASS = saved; start(); }
+  catch (e) { try { localStorage.removeItem('cb_pass:' + acct.id); } catch {} showLogin(e.badPass ? null : e.message); }
+}
+window.addEventListener('hashchange', () => { if (DB) route(); });
 boot();
