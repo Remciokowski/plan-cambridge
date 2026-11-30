@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""
+Cambridge+ — logowanie przez Azure (Playwright) i pobranie wszystkich danych do public/data.json.
+Bazuje na pomyśle i przepływie logowania kolegi (schedule_sync.py), rozbudowane o indeks,
+sale i kierunki. Uruchamiane na GitHub Actions. Dane logowania w sekretach: AZURE_EMAIL, AZURE_PASSWORD.
+"""
+import asyncio
+import json
+import os
+import pathlib
+import sys
+from datetime import datetime, timedelta
+
+import pytz
+from icalendar import Calendar, Event
+from playwright.async_api import async_playwright
+
+CAMBRIDGE_URL = "https://student.szkolafilmowa.pl/palio/html.run?_Instance=cambridge"
+HERE = pathlib.Path(__file__).parent
+PUBLIC = HERE / "public"
+TZ = pytz.timezone("Europe/Warsaw")
+
+EMAIL = os.environ.get("AZURE_EMAIL")
+PASSWORD = os.environ.get("AZURE_PASSWORD")
+
+
+def load_config():
+    cfg = {"weeks_my": 8, "weeks_rooms": 2, "weeks_programs": 4, "programs": []}
+    p = HERE / "config.json"
+    if p.exists():
+        try:
+            cfg.update(json.loads(p.read_text("utf-8")))
+        except Exception as e:
+            print(f"⚠️  config.json nieczytelny: {e}")
+    return cfg
+
+
+async def login(page):
+    print("🌐 Otwieram Cambridge…")
+    await page.goto(CAMBRIDGE_URL, wait_until="domcontentloaded")
+    await page.wait_for_timeout(2500)
+
+    print("🔐 Klikam logowanie przez Azure…")
+    for sel in ['input[value="Zaloguj przez Azure"]', 'input[value*="Azure"]', 'a:has-text("Azure")']:
+        if await page.locator(sel).count():
+            await page.click(sel)
+            break
+    await page.wait_for_timeout(3000)
+
+    print("📧 E-mail…")
+    await page.wait_for_selector('input[type="email"]', timeout=20000)
+    await page.fill('input[type="email"]', EMAIL)
+    await page.click('input[type="submit"]')
+    await page.wait_for_timeout(3000)
+
+    print("🔑 Hasło…")
+    await page.wait_for_selector('input[type="password"]', timeout=20000)
+    await page.fill('input[type="password"]', PASSWORD)
+    await page.click('input[type="submit"]')
+    await page.wait_for_timeout(5000)
+
+    # "Pozostać zalogowanym?" -> Nie
+    for sel in ['input[value="No"]', 'input[value="Nie"]', '#idBtn_Back']:
+        if await page.locator(sel).count():
+            await page.click(sel)
+            await page.wait_for_timeout(3000)
+            break
+    await page.wait_for_timeout(4000)
+    # wróć na stronę główną Cambridge, żeby mieć pełne menu
+    await page.goto(CAMBRIDGE_URL, wait_until="domcontentloaded")
+    await page.wait_for_timeout(2500)
+
+
+def build_ics(data):
+    cal = Calendar()
+    cal.add("prodid", "-//Cambridge+//PL")
+    cal.add("version", "2.0")
+    cal.add("calscale", "GREGORIAN")
+    cal.add("x-wr-calname", "Plan zajęć WSF")
+    cal.add("x-wr-timezone", "Europe/Warsaw")
+    seen = set()
+    weeks = (data.get("myPlan") or {}).get("weeks") or {}
+    for wk in weeks.values():
+        for e in wk.get("events", []):
+            if not e.get("date") or not e.get("start"):
+                continue
+            key = (e["date"], e["start"], e.get("subject"))
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                sd = TZ.localize(datetime.strptime(f'{e["date"]} {e["start"]}', "%Y-%m-%d %H:%M"))
+                ed = TZ.localize(datetime.strptime(f'{e["date"]} {e["end"]}', "%Y-%m-%d %H:%M"))
+            except Exception:
+                continue
+            ev = Event()
+            ev.add("summary", e.get("subject") or "Zajęcia")
+            ev.add("dtstart", sd)
+            ev.add("dtend", ed)
+            if e.get("room"):
+                ev.add("location", "Sala " + e["room"])
+            if e.get("teacher"):
+                ev.add("description", e["teacher"])
+            ev.add("uid", f'{sd.strftime("%Y%m%d%H%M")}-{abs(hash(key)) % 100000}@bikowski.media')
+            cal.add_component(ev)
+    return cal.to_ical()
+
+
+async def main():
+    if not EMAIL or not PASSWORD:
+        print("❌ Brak AZURE_EMAIL / AZURE_PASSWORD w sekretach.")
+        sys.exit(1)
+    cfg = load_config()
+    print(f"🚀 Start. Konto: {EMAIL}  (hasło: {'ustawione' if PASSWORD else 'BRAK'})")
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True, args=["--no-sandbox"])
+        ctx = await browser.new_context(locale="pl-PL")
+        page = await ctx.new_page()
+        try:
+            await login(page)
+        except Exception as e:
+            await page.screenshot(path=str(HERE / "debug_login.png"))
+            print(f"❌ Logowanie nie powiodło się: {e}")
+            await browser.close()
+            sys.exit(1)
+
+        print("📥 Pobieram dane (plan, indeks, sale, kierunki)…")
+        await page.add_script_tag(path=str(HERE / "scrape_core.js"))
+        data = await page.evaluate("(cfg) => window.CAMBRIDGE_BUILD(cfg)", cfg)
+        await browser.close()
+
+    weeks = (data.get("myPlan") or {}).get("weeks") or {}
+    nevents = sum(len(w.get("events", [])) for w in weeks.values())
+    print(f"✅ Plan: {len(weeks)} tygodni / {nevents} zajęć | "
+          f"indeks: {'tak' if data.get('index') else 'nie'} | "
+          f"sale: {len((data.get('rooms') or {}).get('list', []))} | "
+          f"kierunki: {len(data.get('programs', []))}")
+
+    if nevents == 0 and not data.get("index"):
+        print("⚠️  Pusto — nie nadpisuję danych (możliwy problem z sesją).")
+        sys.exit(1)
+
+    PUBLIC.mkdir(exist_ok=True)
+    (PUBLIC / "data.json").write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), "utf-8")
+    (PUBLIC / "plan_zajec.ics").write_bytes(build_ics(data))
+    print("💾 Zapisano public/data.json oraz public/plan_zajec.ics")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
